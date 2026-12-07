@@ -1,0 +1,38 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated files
+uploads/
+outputs/
+storage/
+*.log
+
+# Secrets and local configuration
+*.key
+*.pem
+.aistudio/
+.vscode/
+Thumbs.db
+
+
+backend/fruitvision_records.json
+
+backend/processed/

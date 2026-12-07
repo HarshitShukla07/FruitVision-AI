@@ -1,0 +1,8 @@
+{
+  "name": "Remix FruitVision AI - Digital Image Processing \u0026 Fruit Analysis",
+  "description": "Professional Digital Image Processing and computer vision platform for fruit image analysis, filtering, segmentation, and feature extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
