@@ -81,7 +81,7 @@ def stable_softmax(logits: np.ndarray) -> np.ndarray:
 
 
 def _iter_layers_recursive(layer_or_model: Any) -> List[Any]:
-    """Flattens a Keras model and nested Functional/Sequential submodels into a layer list."""
+    """Flattens a TFLite model and nested Functional/Sequential submodels into a layer list."""
     collected: List[Any] = []
     sublayers = getattr(layer_or_model, "layers", None)
     if not sublayers:
@@ -95,7 +95,7 @@ def _iter_layers_recursive(layer_or_model: Any) -> List[Any]:
 
 
 class FruitClassifierInterface(ABC):
-    """Abstract interface for Keras/TensorFlow fruit classification."""
+    """Abstract interface for LiteRT fruit classification."""
 
     @abstractmethod
     def is_model_available(self) -> bool:
@@ -120,13 +120,13 @@ class FruitClassifierInterface(ABC):
 
 class ResNet50FruitClassifier(FruitClassifierInterface):
     """
-    Production TensorFlow/Keras inference service for the custom-trained ResNet50 model.
-    - Loads backend/ml_models/fruit_classification_model.keras once with compile=False and reuses it.
+    Production LiteRT inference service for the custom-trained ResNet50 model.
+    - Loads backend/ml_models/fruit_classification_model.tflite once with LiteRT and reuses it.
     - Inspects embedded preprocessing layers and applies matching normalization.
     - Applies softmax to linear output logits.
     - Strictly validates backend/ml_models/class_names.json count against model output neurons
       without ever truncating or arbitrarily reordering labels.
-    - Gracefully reports 'Model not loaded' when the .keras file is missing.
+    - Gracefully reports 'Model not loaded' when the .tflite file is missing.
     """
 
     def __init__(self) -> None:
@@ -140,7 +140,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
         self._load_error: Optional[str] = None
         self._loaded_at: Optional[str] = None
 
-        self._architecture: str = "ResNet50 (Fruit-262, Keras Classifier)"
+        self._architecture: str = "ResNet50 (Fruit-262, LiteRT Classifier)"
         self._input_resolution: List[int] = list(DEFAULT_INPUT_RESOLUTION)
         self._channels_first: bool = False
         self._model_output_classes: Optional[int] = DEFAULT_EXPECTED_OUTPUTS
@@ -150,7 +150,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
         # Verified Fruit-262 training architecture embeds ResNet50 preprocess_input
         # inside the saved .keras model -> feed raw RGB float32 pixels in [0, 255].
         self._detected_preprocessing: Optional[str] = (
-            "Embedded ResNet50 preprocess_input inside Keras model — feeding raw RGB float32 [0, 255]"
+            "Embedded ResNet50 preprocess_input inside TFLite model — feeding raw RGB float32 [0, 255]"
         )
         self._auto_normalization: str = "0_255"
         env_norm = (settings.ML_NORMALIZATION or "0_255").strip().lower()
@@ -176,133 +176,32 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             self._labels = []
             self._labels_error = f"Failed to parse {self.labels_path.name}: {exc}"
 
-    def _inspect_loaded_model(self, model: Any) -> None:
-        # 1. Input shape inspection
-        in_shape = getattr(model, "input_shape", None)
-        if isinstance(in_shape, list) and len(in_shape) > 0:
-            in_shape = in_shape[0]
-        if isinstance(in_shape, tuple) and len(in_shape) == 4:
-            d1, d2, d3 = in_shape[1], in_shape[2], in_shape[3]
-            if all(isinstance(d, int) and d > 0 for d in (d1, d2, d3)):
-                if d1 in (1, 3) and d2 > 3 and d3 > 3:
-                    self._channels_first = True
-                    self._input_resolution = [int(d2), int(d3), int(d1)]
-                else:
-                    self._channels_first = False
-                    self._input_resolution = [int(d1), int(d2), int(d3)]
-
-        # 2. Output neuron count inspection
-        out_shape = getattr(model, "output_shape", None)
-        if isinstance(out_shape, list) and len(out_shape) > 0:
-            out_shape = out_shape[0]
-        if isinstance(out_shape, tuple) and len(out_shape) >= 2 and isinstance(out_shape[-1], int):
-            self._model_output_classes = int(out_shape[-1])
-
-        # 3. Output activation inspection (linear logits vs softmax)
-        self._output_is_softmax = False
-        self._output_activation = "linear_logits"
-        top_layers = getattr(model, "layers", [])
-        if top_layers:
-            last_layer = top_layers[-1]
-            last_cls = last_layer.__class__.__name__.lower()
-            act = getattr(last_layer, "activation", None)
-            act_name = getattr(act, "__name__", str(act or "")).lower()
-            if "softmax" in last_cls or "softmax" in act_name:
-                self._output_is_softmax = True
-                self._output_activation = "softmax"
-            elif "linear" in act_name or act is None:
-                self._output_is_softmax = False
-                self._output_activation = "linear_logits"
-            else:
-                self._output_is_softmax = False
-                self._output_activation = act_name
-
-        # 4. Architecture & preprocessing layer inspection
-        all_layers = _iter_layers_recursive(model)
-        names_lower = [
-            f"{getattr(layer, 'name', '')} {layer.__class__.__name__}".lower()
-            for layer in all_layers
-        ]
-
-        if any("resnet50" in n or "conv5_block3" in n for n in names_lower):
-            self._architecture = "ResNet50 (Fruit-262, Keras Classifier)"
-        elif any("mobilenetv2" in n or "mobilenet" in n for n in names_lower):
-            self._architecture = "MobileNetV2 (Keras Classifier)"
-        elif any("efficientnet" in n for n in names_lower):
-            self._architecture = "EfficientNet (Keras Classifier)"
-        else:
-            self._architecture = f"Keras {model.__class__.__name__} Classifier"
-
-        # Inspect early layers (before backbone conv blocks) for embedded preprocessing.
-        # In Keras 3 / TF 2.19, keras.applications.resnet50.preprocess_input() expands into
-        # GetItem / Reverse / BiasAdd / Subtract / Add / OpLambda layers inside the graph.
-        detected_notes: List[str] = []
-        has_embedded_preprocessing = False
-
-        for layer in all_layers[:20]:
-            cls_name = layer.__class__.__name__
-            cls_lower = cls_name.lower()
-            layer_name = getattr(layer, "name", "").lower()
-
-            if cls_lower == "rescaling":
-                cfg = layer.get_config() if hasattr(layer, "get_config") else {}
-                scale = cfg.get("scale")
-                offset = cfg.get("offset")
-                detected_notes.append(f"Embedded Rescaling(scale={scale}, offset={offset})")
-                has_embedded_preprocessing = True
-            elif cls_lower == "normalization":
-                detected_notes.append("Embedded Keras Normalization layer")
-                has_embedded_preprocessing = True
-            elif (
-                "preprocess_input" in layer_name
-                or cls_lower in ("getitem", "biasadd", "subtract", "reverse", "stridedslice")
-                or ("resnet" in layer_name and cls_lower in ("lambda", "tfoplambda", "function"))
-                or (
-                    cls_lower in ("lambda", "tfoplambda")
-                    and any(tok in layer_name for tok in ("bias", "sub", "mean", "bgr", "scale", "norm", "preproc"))
-                )
-            ):
-                detected_notes.append(f"Embedded preprocessing ({cls_name}: {getattr(layer, 'name', '')})")
-                has_embedded_preprocessing = True
-
-        if has_embedded_preprocessing:
-            self._auto_normalization = "0_255"
-            self._detected_preprocessing = "; ".join(detected_notes[:4]) + " -> feeding raw RGB float32 [0, 255]"
-        elif "resnet" in self._architecture.lower():
-            # Verified Fruit-262 training pipeline embeds ResNet50 preprocess_input inside the model.
-            # Keep raw RGB float32 [0, 255] so preprocess_input is never applied twice.
-            self._auto_normalization = "0_255"
-            self._detected_preprocessing = (
-                "ResNet50 model (embedded preprocess_input expected) -> feeding raw RGB float32 [0, 255]"
-            )
-        elif "mobilenet" in self._architecture.lower():
-            self._auto_normalization = "-1_1"
-            self._detected_preprocessing = "No embedded Rescaling layer detected -> using MobileNetV2 [-1, 1]"
-        else:
-            self._auto_normalization = "0_1"
-            self._detected_preprocessing = "No embedded Rescaling layer detected -> using standard [0, 1]"
-
     def _load_model_from_disk(self) -> bool:
         self._model = None
         self._load_error = None
-        if not self.model_path.exists() or not self.model_path.is_file():
+        self._loaded_at = None
+        if not self.model_path.is_file():
             return False
-
         try:
-            try:
-                import keras  # type: ignore
-                load_fn = keras.models.load_model
-            except ImportError:
-                import tensorflow as tf  # type: ignore
-                load_fn = tf.keras.models.load_model
-
-            loaded = load_fn(str(self.model_path), compile=False)
+            from ai_edge_litert.interpreter import Interpreter
+            loaded = Interpreter(model_path=str(self.model_path), num_threads=1)
+            loaded.allocate_tensors()
+            inputs = loaded.get_input_details()
+            outputs = loaded.get_output_details()
+            if len(inputs) != 1 or len(outputs) != 1:
+                raise ValueError("Expected one input and one output.")
+            if tuple(inputs[0]["shape"]) != (1, 100, 100, 3):
+                raise ValueError("Unexpected input shape.")
+            if tuple(outputs[0]["shape"]) != (1, 262):
+                raise ValueError("Unexpected output shape.")
+            if inputs[0]["dtype"] != np.float32 or outputs[0]["dtype"] != np.float32:
+                raise ValueError("Expected float32 input and output.")
+            self._input_index = inputs[0]["index"]
+            self._output_index = outputs[0]["index"]
             self._model = loaded
             self._loaded_at = datetime.now(timezone.utc).isoformat()
-            self._inspect_loaded_model(loaded)
             return True
         except Exception as exc:
-            self._model = None
             self._load_error = f"Failed to load {self.model_path.name}: {exc}"
             print(f"[ResNet50FruitClassifier] {self._load_error}")
             return False
@@ -383,17 +282,15 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
         normalization: Optional[str] = None,
     ) -> ModelStatusResponse:
         ext = Path(model_filename).suffix.lower()
-        if ext not in {".keras", ".h5", ".hdf5"}:
-            raise ValueError("Python/FastAPI backend requires a .keras or .h5 model file.")
+        if ext != ".tflite":
+            raise ValueError("This lightweight backend requires a .tflite model file.")
 
         if class_bytes is not None:
             parsed = parse_class_labels_bytes(class_bytes, class_filename or "class_names.json")
             self.labels_path.parent.mkdir(parents=True, exist_ok=True)
             self.labels_path.write_text(json.dumps(parsed, indent=2) + "\n", encoding="utf-8")
 
-        target_path = settings.ML_MODELS_DIR / "fruit_classification_model.keras"
-        if ext in {".h5", ".hdf5"}:
-            target_path = settings.ML_MODELS_DIR / f"fruit_classification_model{ext}"
+        target_path = settings.ML_MODELS_DIR / "fruit_classification_model.tflite"
 
         with self._lock:
             settings.ML_MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -406,7 +303,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             self._load_labels_from_disk()
             ok = self._load_model_from_disk()
             if not ok:
-                raise RuntimeError(self._load_error or "Failed to load uploaded Keras model.")
+                raise RuntimeError(self._load_error or "Failed to load uploaded TFLite model.")
             return self.get_status()
 
     def remove_model(self, preserve_classes: bool = True) -> ModelStatusResponse:
@@ -468,11 +365,11 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             t0 = time.perf_counter()
             batch, norm_used, shape_used = self._preprocess_rgb_array(rgb_uint8)
 
-            raw_output = self._model(batch, training=False)
-            if hasattr(raw_output, "numpy"):
-                output_np = raw_output.numpy()
-            else:
-                output_np = np.asarray(raw_output)
+            self._model.set_tensor(self._input_index, np.ascontiguousarray(batch, dtype=np.float32))
+            self._model.invoke()
+            output_np = self._model.get_tensor(self._output_index)
+            if not np.all(np.isfinite(output_np)):
+                raise RuntimeError("Model returned non-finite logits.")
 
             scores = np.asarray(output_np, dtype=np.float64).reshape(-1)
 
@@ -514,7 +411,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
                 "inference_time_ms": elapsed_ms,
                 "input_shape_used": shape_used,
                 "normalization_used": norm_used,
-                "model_format": "keras-resnet50",
+                "model_format": "tflite-resnet50",
                 "output_activation": activation_label,
             }
 
@@ -563,7 +460,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             else validation_msg
             if (model_loaded and mismatch and validation_msg)
             else (
-                "Place your trained ResNet50 Keras model at backend/ml_models/fruit_classification_model.keras "
+                "Place your trained ResNet50 TFLite model at backend/ml_models/fruit_classification_model.tflite "
                 "and verify backend/ml_models/class_names.json matches the 262 output classes, then reload or restart."
             )
         )
@@ -572,7 +469,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             is_trained=ready,
             classes_loaded=len(self._labels) > 0,
             status=status_text,
-            model_format="keras-resnet50" if model_loaded else None,
+            model_format="tflite-resnet50" if model_loaded else None,
             model_url=None,
             architecture=self._architecture,
             input_resolution=list(self._input_resolution),
@@ -585,7 +482,7 @@ class ResNet50FruitClassifier(FruitClassifierInterface):
             class_count_mismatch=mismatch,
             validation_message=validation_msg or self._load_error,
             target_classes=self._labels,
-            weights_path="backend/ml_models/fruit_classification_model.keras",
+            weights_path="backend/ml_models/fruit_classification_model.tflite",
             labels_path="backend/ml_models/class_names.json",
             weights_found=weights_found,
             required_weight_files=[],

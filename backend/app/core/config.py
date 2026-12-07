@@ -1,4 +1,4 @@
-import os
+﻿import os
 from pathlib import Path
 from pydantic import BaseModel
 
@@ -23,9 +23,9 @@ class Settings(BaseModel):
     MAX_FILE_SIZE_MB: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "15"))
     ALLOWED_EXTENSIONS: set = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"}
     
-    # ML model paths (custom-trained ResNet50 Keras classifier — Fruit-262 v7)
+    # ML model paths (custom-trained ResNet50 Keras classifier â€” Fruit-262 v7)
     ML_MODEL_PATH: str = os.getenv(
-        "ML_MODEL_PATH", str(ML_MODELS_DIR / "fruit_classification_model.keras")
+        "ML_MODEL_PATH", str(ML_MODELS_DIR / "fruit_classification_model.tflite")
     )
     ML_LABELS_PATH: str = os.getenv(
         "ML_LABELS_PATH", str(ML_MODELS_DIR / "class_names.json")
@@ -44,3 +44,4 @@ class Settings(BaseModel):
 
 
 settings = Settings()
+
